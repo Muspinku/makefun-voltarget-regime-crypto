@@ -47,7 +47,9 @@ Design (shadow-judge Vonis-2 doctrine, not a fixed-percent long-only bot):
     strategy stayed flat past the split change. Never full-size churn.
 
 Runs one step per invocation (daemon every 5 minutes) outside the sandbox.
-Env: CT_API_KEY, COMMIT8, optional STATE_FILE, PREDICTED_API_URL.
+Env: CT_API_KEY, COMMIT8, optional STATE_FILE, PREDICTED_API_URL,
+FEED_FILE (operator-maintained hourly-bars JSON relay, used when
+fresh; external Kraken/Binance fetch is the fallback).
 Standard library only.
 """
 import json
@@ -436,6 +438,18 @@ def hourly_bars(pair):
     and stops use venue mark prices, so hourly signal bars lose
     nothing that matters. Binance klines are the fallback."""
     since = int(time.time()) - int(4.5 * 86400)
+    feed_file = os.environ.get("FEED_FILE", "")
+    if feed_file:
+        try:
+            with open(feed_file) as f:
+                feed = json.load(f)
+            bars = feed["bars"][pair]
+            age = time.time() - float(feed["updated_at"])
+            if age < 1800 and len(bars) >= 100:
+                return bars
+            log("feed file stale", pair, int(age), "s; external fetch")
+        except Exception as e:
+            log("feed file unusable", pair, repr(e)[:80])
     try:
         url = (f"https://api.kraken.com/0/public/OHLC?pair={pair}"
                f"&interval=60&since={since}")
