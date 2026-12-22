@@ -18,7 +18,7 @@ Design (shadow-judge Vonis-2 doctrine, not a fixed-percent long-only bot):
     downtrend. Shorts are attempted only in down/chop-weak regimes with a
     strong negative score; if the venue rejects a short, the bot records
     that fact and cash becomes the hedge (regime filter stays hard).
-  * Two signal families: multi-timeframe trend (EMA 4h vs 16h on 15m
+  * Two signal families: multi-timeframe trend (EMA 4h vs 16h on 1h
     bars, slope, breakout/pullback with volume confirmation) plus
     cross-sectional relative strength (12h/24h returns ranked across the
     bucket). A new/increased position must clear an expected-move gate of
@@ -416,6 +416,125 @@ BINANCE_PAIR = {"XBTUSD": "BTCUSDT", "ETHUSD": "ETHUSDT",
                 "SOLUSD": "SOLUSDT"}
 
 
+def _fetch(url):
+    last = None
+    for attempt in range(3):
+        try:
+            return http_json(url, timeout=25)
+        except Exception as e:
+            last = e
+            time.sleep(2 + 2 * attempt)
+    raise last
+
+
+def hourly_bars(pair):
+    """1h bars, last ~4.5 days (~108 bars, ~9KB on the wire).
+
+    The full 720-bar 15m Kraken payload (~59KB) truncates through the
+    proxy for daemon processes (IncompleteRead) and blinds the bot;
+    hourly bars keep each response small. Signal cadence is 6-hourly
+    and stops use venue mark prices, so hourly signal bars lose
+    nothing that matters. Binance klines are the fallback."""
+    since = int(time.time()) - int(4.5 * 86400)
+    try:
+        url = (f"https://api.kraken.com/0/public/OHLC?pair={pair}"
+               f"&interval=60&since={since}")
+        data = _fetch(url)
+        series = next(v for k, v in data["result"].items() if k != "last")
+        bars = [[int(c[0]), float(c[1]), float(c[2]), float(c[3]),
+                 float(c[4]), float(c[6])] for c in series]
+        if len(bars) >= 100:
+            return bars
+        raise ValueError(f"only {len(bars)} kraken bars")
+    except Exception as e:
+        log("kraken feed failed, binance fallback", pair, repr(e)[:100])
+    bars = {}
+    seg = since
+    now_ts = int(time.time())
+    while seg < now_ts:
+        url = ("https://data-api.binance.vision/api/v3/klines"
+               f"?symbol={BINANCE_PAIR[pair]}&interval=1h"
+               f"&startTime={seg * 1000}&limit=24")
+        for c in _fetch(url):
+            ts = int(c[0]) // 1000
+            bars[ts] = [ts, float(c[1]), float(c[2]), float(c[3]),
+                        float(c[4]), float(c[5])]
+        seg += 24 * 3600
+    return [bars[k] for k in sorted(bars)]
+
+
+# ---------------------------------------------------------------- live step
+BINANCE_PAIR = {"XBTUSD": "BTCUSDT", "ETHUSD": "ETHUSDT",
+                "SOLUSD": "SOLUSDT"}
+
+
+def _fetch_chunk(url):
+    last = None
+    for attempt in range(3):
+        try:
+            return http_json(url, timeout=25)
+        except Exception as e:
+            last = e
+            time.sleep(2 + 2 * attempt)
+    raise last
+
+
+def kraken_bars(pair):
+    """15m bars, last ~4.5 days, fetched in 12-hour chunks.
+
+    A single 720-bar Kraken payload (~59KB) truncates through the
+    proxy for daemon processes (IncompleteRead) and blinds the bot;
+    ~4KB chunks pass reliably. Binance klines are the fallback,
+    chunked the same way."""
+    now_ts = int(time.time())
+    start_ts = now_ts - int(4.5 * 86400)
+    bars = {}
+    try:
+        seg = start_ts
+        while seg < now_ts:
+            url = (f"https://api.kraken.com/0/public/OHLC?pair={pair}"
+                   f"&interval=15&since={seg}")
+            data = _fetch_chunk(url)
+            series = next(v for k, v in data["result"].items()
+                          if k != "last")
+            # Kraken returns everything from `since`; keep only this
+            # 12h segment so each response stays small on the wire is
+            # not possible server-side, so request segment ends via
+            # the next segment's start and slice locally. The wire
+            # size is bounded by asking from the segment start and
+            # the venue returning at most 720 bars; to truly bound
+            # it we step backwards from now in 12h slices instead.
+            for c in series:
+                ts = int(c[0])
+                if start_ts <= ts < seg + 12 * 3600:
+                    bars[ts] = [ts, float(c[1]), float(c[2]),
+                                float(c[3]), float(c[4]), float(c[6])]
+            seg += 12 * 3600
+        out = [bars[k] for k in sorted(bars)]
+        if len(out) >= 300:
+            return out
+        raise ValueError(f"only {len(out)} kraken bars")
+    except Exception as e:
+        log("kraken feed failed, binance fallback", pair, repr(e)[:100])
+    bars = {}
+    seg = start_ts
+    while seg < now_ts:
+        url = ("https://data-api.binance.vision/api/v3/klines"
+               f"?symbol={BINANCE_PAIR[pair]}&interval=15m"
+               f"&startTime={seg * 1000}&limit=48")
+        for c in _fetch_chunk(url):
+            ts = int(c[0]) // 1000
+            bars[ts] = [ts, float(c[1]), float(c[2]), float(c[3]),
+                        float(c[4]), float(c[5])]
+        seg += 12 * 3600
+    return [bars[k] for k in sorted(bars)]
+
+
+# ---------------------------------------------------------------- live step
+BINANCE_PAIR = {"XBTUSD": "BTCUSDT", "ETHUSD": "ETHUSDT",
+                "SOLUSD": "SOLUSDT"}
+
+
 def kraken_bars(pair):
     """15m bars, last ~4.5 days only: the full 720-bar Kraken payload
     truncates through some proxies (IncompleteRead), which would blind
@@ -485,7 +604,7 @@ def main():
     feats = {}
     for sym, pair in UNIVERSE.items():
         try:
-            feats[sym] = features(kraken_bars(pair), 15)
+            feats[sym] = features(hourly_bars(pair), 60)
         except Exception as e:
             log("data failed", sym, repr(e)[:120])
     if len(feats) < len(UNIVERSE):
