@@ -412,12 +412,37 @@ def guard_scale(split_pnl_frac, split_peak_frac):
 
 
 # ---------------------------------------------------------------- live step
+BINANCE_PAIR = {"XBTUSD": "BTCUSDT", "ETHUSD": "ETHUSDT",
+                "SOLUSD": "SOLUSDT"}
+
+
 def kraken_bars(pair):
-    url = f"https://api.kraken.com/0/public/OHLC?pair={pair}&interval=15"
+    """15m bars, last ~4.5 days only: the full 720-bar Kraken payload
+    truncates through some proxies (IncompleteRead), which would blind
+    the bot. Retry, then fall back to Binance public klines."""
+    since = int(time.time()) - int(4.5 * 86400)
+    url = (f"https://api.kraken.com/0/public/OHLC?pair={pair}"
+           f"&interval=15&since={since}")
+    last = None
+    for attempt in range(3):
+        try:
+            data = http_json(url, timeout=30)
+            series = next(v for k, v in data["result"].items()
+                          if k != "last")
+            bars = [[int(c[0]), float(c[1]), float(c[2]), float(c[3]),
+                     float(c[4]), float(c[6])] for c in series]
+            if len(bars) >= 300:
+                return bars
+            last = ValueError(f"only {len(bars)} bars")
+        except Exception as e:
+            last = e
+        time.sleep(2 + 2 * attempt)
+    log("kraken feed failed, binance fallback", pair, repr(last)[:100])
+    url = ("https://data-api.binance.vision/api/v3/klines"
+           f"?symbol={BINANCE_PAIR[pair]}&interval=15m&limit=432")
     data = http_json(url, timeout=30)
-    series = next(v for k, v in data["result"].items() if k != "last")
-    return [[int(c[0]), float(c[1]), float(c[2]), float(c[3]),
-             float(c[4]), float(c[6])] for c in series]
+    return [[int(c[0]) // 1000, float(c[1]), float(c[2]), float(c[3]),
+             float(c[4]), float(c[5])] for c in data]
 
 
 def main():
